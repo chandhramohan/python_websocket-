@@ -1,0 +1,40 @@
+services:
+  # MySQL Database
+  mysql:
+    image: mysql:8.0
+    container_name: chat_mysql
+    ports:
+      - "3306:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: rootpass
+      MYSQL_DATABASE: chatdb
+      MYSQL_USER: chatuser
+      MYSQL_PASSWORD: MyNewPass1432!
+    volumes:
+      - mysql_data:/var/lib/mysql
+
+  # NATS Message Broker
+  nats:
+    image: nats:latest
+    container_name: nats_server
+    ports:
+      - "4222:4222"
+      - "8222:8222"
+
+  # FastAPI Application
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: fastapi_app
+    ports:
+      - "9004:9004"
+    depends_on:
+      - mysql
+      - nats
+    environment:
+      - DATABASE_URL=mysql+aiomysql://chatuser:MyNewPass1432!@mysql:3306/chatdb
+      - NATS_URL=nats://nats:4222
+
+volumes:
+  mysql_data:
