@@ -23,8 +23,9 @@ async def init_nats():
         # Subscribe to different message types
         await nats_client.subscribe("chat.broadcast", cb=handle_broadcast)
         await nats_client.subscribe("chat.direct", cb=handle_direct_message)
+        await nats_client.subscribe("chat.multiuser", cb=handle_multi_user_message)
         await nats_client.subscribe("chat.system", cb=handle_system_message)
-        print("✅ NATS subscriptions active")
+        print("✅ NATS subscriptions active (broadcast, direct, multiuser, system)")
         nats_enabled = True
         
     except (asyncio.TimeoutError, Exception) as e:
@@ -119,6 +120,57 @@ async def handle_direct_message(msg):
     except Exception as e:
         print(f"❌ Error handling NATS direct message: {e}")
 
+async def handle_multi_user_message(msg):
+    """Handle multi-user targeted messages from NATS"""
+    try:
+        message_data = json.loads(msg.data.decode())
+        content = message_data.get("content", "")
+        target_user_ids = message_data.get("target_users", [])
+        sender_info = message_data.get("sender", "Unknown")
+        sender_id = message_data.get("sender_id")
+        
+        delivered_count = 0
+        queued_count = 0
+        
+        for receiver_id in target_user_ids:
+            # Try to deliver immediately
+            if connection_manager.is_online(receiver_id):
+                success = await connection_manager.send_personal_message(
+                    f"[NATS Multi from {sender_info}] {content}", 
+                    receiver_id
+                )
+                
+                if success:
+                    delivered_count += 1
+                    print(f"📧 NATS multi-user message delivered to user {receiver_id}")
+                    
+                    # Mark as delivered in database
+                    async with AsyncSessionLocal() as db:
+                        msg = await MessageService.save_message(
+                            db, sender_id=sender_id, receiver_id=receiver_id, 
+                            content=f"[NATS Multi] {content}"
+                        )
+                        await MessageService.mark_as_delivered(db, msg)
+                        await db.commit()
+                else:
+                    queued_count += 1
+                    print(f"⚠️ Failed to deliver NATS multi message to user {receiver_id}")
+            else:
+                # Save for later delivery
+                queued_count += 1
+                async with AsyncSessionLocal() as db:
+                    await MessageService.save_message(
+                        db, sender_id=sender_id, receiver_id=receiver_id, 
+                        content=f"[NATS Multi] {content}"
+                    )
+                    await db.commit()
+                print(f"📬 NATS multi message queued for offline user {receiver_id}")
+        
+        print(f"📊 NATS Multi-user delivery: {delivered_count} delivered, {queued_count} queued")
+        
+    except Exception as e:
+        print(f"❌ Error handling NATS multi-user message: {e}")
+
 async def handle_system_message(msg):
     """Handle system messages from NATS"""
     try:
@@ -185,6 +237,44 @@ async def publish_direct_message(content: str, receiver_id: int, sender_info: st
     )
     return False
 
+async def publish_multi_user_message(content: str, target_user_ids: list, sender_info: str = "Server", sender_id: int = None):
+    """Publish multi-user message to NATS with fallback"""
+    global nats_enabled
+    
+    # Handle single user ID (convert to list)
+    if isinstance(target_user_ids, int):
+        target_user_ids = [target_user_ids]
+    
+    if nats_enabled and nats_client.is_connected:
+        try:
+            message_data = {
+                "content": content,
+                "target_users": target_user_ids,
+                "sender": sender_info,
+                "sender_id": sender_id,
+                "type": "multiuser"
+            }
+            await nats_client.publish("chat.multiuser", json.dumps(message_data).encode())
+            print(f"🎯 Published multi-user message to NATS for users {target_user_ids}")
+            return True
+        except Exception as e:
+            print(f"❌ Failed to publish multi-user message: {e}")
+            nats_enabled = False
+    
+    # Fallback to local delivery
+    print(f"🔄 Using local multi-user message fallback")
+    success_count = 0
+    for user_id in target_user_ids:
+        success = await connection_manager.send_personal_message(
+            f"[Local Multi from {sender_info}] {content}", 
+            user_id
+        )
+        if success:
+            success_count += 1
+    
+    print(f"📊 Local multi-user fallback: {success_count}/{len(target_user_ids)} delivered")
+    return False
+
 async def publish_system_message(message: str):
     """Publish system-wide message to NATS"""
     if nats_client.is_connected:
@@ -199,6 +289,17 @@ async def publish_system_message(message: str):
             print(f"❌ Failed to publish system message: {e}")
     else:
         print("❌ NATS not connected - cannot publish")
+
+# New function for enhanced server admin broadcasts with targeting
+async def publish_targeted_server_message(message: str, target_type: str = "all", target_users: list = None):
+    """Enhanced server broadcast with targeting options"""
+    if target_type == "all":
+        return await publish_broadcast(message, sender_info="Server Admin")
+    elif target_type == "multi" and target_users:
+        return await publish_multi_user_message(message, target_users, sender_info="Server Admin")
+    else:
+        print("❌ Invalid target type or missing target users")
+        return False
 
 async def close_nats():
     """Close NATS connection gracefully"""
